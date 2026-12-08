@@ -10,6 +10,7 @@ import (
 	"github.com/JupiterMetaLabs/goroutine-orchestrator/manager/interfaces"
 	"github.com/JupiterMetaLabs/goroutine-orchestrator/manager/local"
 	common "github.com/JupiterMetaLabs/goroutine-orchestrator/test/common"
+	"github.com/JupiterMetaLabs/goroutine-orchestrator/types"
 )
 
 // newNoWGLocal sets up an app and a local manager for the tests below.
@@ -133,5 +134,75 @@ func TestWaitForFunction_UnknownFunctionReturnsNil(t *testing.T) {
 	lm := newNoWGLocal(t, "nowg-unknown-app", "nowg-unknown-local")
 	if err := lm.WaitForFunction("never-started"); err != nil {
 		t.Fatalf("WaitForFunction(unknown) = %v, want nil", err)
+	}
+}
+
+// Review PP-1b57bf: Go() must not publish a routine before its done channel
+// is the one the goroutine closes. Waits running while the same function is
+// being spawned must never time out, and -race must stay quiet.
+func TestWaitForFunction_ConcurrentGo_NeverTimesOut(t *testing.T) {
+	lm := newNoWGLocal(t, "nowg-concurrent-app", "nowg-concurrent-local")
+	const fn = "spawned-while-waiting"
+
+	stop := make(chan struct{})
+	spawnerDone := make(chan struct{})
+	go func() {
+		defer close(spawnerDone)
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			if err := lm.Go(fn, func(ctx context.Context) error { return nil }); err != nil {
+				t.Errorf("Go() failed: %v", err)
+				return
+			}
+		}
+	}()
+
+	for i := 0; i < 300; i++ {
+		if !lm.WaitForFunctionWithTimeout(fn, 2*time.Second) {
+			close(stop)
+			<-spawnerDone
+			t.Fatalf("iteration %d: WaitForFunctionWithTimeout timed out while goroutines finish at once", i)
+		}
+	}
+	close(stop)
+	<-spawnerDone
+	if err := lm.WaitForFunction(fn); err != nil {
+		t.Fatalf("final WaitForFunction() = %v", err)
+	}
+}
+
+// Review PP-7c85b7: a routine registered by hand with NewGoRoutine (never run
+// through Go) has a done channel nobody closes. WaitForFunction must return
+// once the routine is removed with RemoveRoutine instead of blocking forever.
+func TestWaitForFunction_HandRegisteredRoutine_ReturnsAfterRemove(t *testing.T) {
+	const appName, localName, fn = "nowg-hand-app", "nowg-hand-local", "hand-registered"
+	lm := newNoWGLocal(t, appName, localName)
+	tlm, err := types.GetLocalManager(appName, localName)
+	if err != nil {
+		t.Fatalf("GetLocalManager() failed: %v", err)
+	}
+	routine := tlm.NewGoRoutine(fn)
+
+	waited := make(chan error, 1)
+	go func() { waited <- lm.WaitForFunction(fn) }()
+
+	select {
+	case <-waited:
+		t.Fatal("WaitForFunction returned while the routine was still tracked")
+	case <-time.After(100 * time.Millisecond):
+	}
+
+	tlm.RemoveRoutine(routine, false)
+	select {
+	case err := <-waited:
+		if err != nil {
+			t.Fatalf("WaitForFunction() = %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("WaitForFunction did not return after RemoveRoutine")
 	}
 }
