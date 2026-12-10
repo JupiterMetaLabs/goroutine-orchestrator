@@ -188,19 +188,75 @@ func (LM *LocalManagerStruct) GetRoutine(routineID string) (*types.Routine, erro
 }
 
 // WaitForFunction waits for all goroutines of a specific function to complete.
+//
+// It waits on the function wait group when one exists (goroutines started
+// with AddToWaitGroup) AND on the done channel of every goroutine tracked
+// under functionName. Every goroutine spawned by Go has a done channel that
+// is closed when it returns, whether or not it joined a wait group.
+//
+// Before, a function with no wait group returned an error here, so
+// WaitForFunctionWithTimeout never saw it complete and waited its full
+// timeout even when every goroutine had already stopped. The safe branch of
+// Shutdown calls it once per function name, so a manager whose goroutines
+// were started without AddToWaitGroup took the whole shutdown timeout on
+// every stop.
+//
+// A routine counts as finished when its done channel is closed or when it is
+// no longer tracked. A routine registered by hand with NewGoRoutine (not
+// started through Go) is finished when it is removed with RemoveRoutine.
 func (LM *LocalManagerStruct) WaitForFunction(functionName string) error {
 	localManager, err := types.GetLocalManager(LM.AppName, LM.LocalName)
 	if err != nil {
 		return err
 	}
 
-	wg, err := localManager.GetFunctionWg(functionName)
-	if err != nil {
-		return err // No wait group for this function
+	if wg, wgErr := localManager.GetFunctionWg(functionName); wgErr == nil && wg != nil {
+		wg.Wait()
 	}
 
-	wg.Wait()
+	return LM.waitForFunctionRoutines(functionName)
+}
+
+// waitForFunctionRoutines waits until every goroutine currently tracked under
+// functionName has finished: its done channel is closed, or it is no longer in
+// the tracking map. Checking the map as well means a wait cannot hang on a
+// routine whose done channel is never closed (one registered by hand with
+// NewGoRoutine and later removed with RemoveRoutine).
+func (LM *LocalManagerStruct) waitForFunctionRoutines(functionName string) error {
+	routines, err := LM.GetAllGoroutines()
+	if err != nil {
+		return err
+	}
+	for _, routine := range routines {
+		if routine == nil || routine.GetFunctionName() != functionName {
+			continue
+		}
+		LM.waitForRoutineGone(routine)
+	}
 	return nil
+}
+
+// routineGonePollInterval is how often waitForRoutineGone checks whether a
+// routine is still tracked while its done channel stays open.
+const routineGonePollInterval = 10 * time.Millisecond
+
+// waitForRoutineGone blocks until routine's done channel is closed or the
+// routine is no longer tracked by this local manager.
+func (LM *LocalManagerStruct) waitForRoutineGone(routine *types.Routine) {
+	done := routine.DoneChan()
+	id := routine.GetID()
+	ticker := time.NewTicker(routineGonePollInterval)
+	defer ticker.Stop()
+	for {
+		if _, err := LM.GetRoutine(id); err != nil {
+			return // no longer tracked
+		}
+		select {
+		case <-done: // a nil channel never fires; the poll handles it
+			return
+		case <-ticker.C:
+		}
+	}
 }
 
 // WaitForFunctionWithTimeout waits for all goroutines of a function with a timeout.

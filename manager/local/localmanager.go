@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	Helper "github.com/JupiterMetaLabs/goroutine-orchestrator/internal/helper/routine"
 	"github.com/JupiterMetaLabs/goroutine-orchestrator/manager/errors"
 	"github.com/JupiterMetaLabs/goroutine-orchestrator/manager/interfaces"
 	"github.com/JupiterMetaLabs/goroutine-orchestrator/metrics"
@@ -489,11 +490,18 @@ func (LM *LocalManagerStruct) spawnGoroutine(functionName string, workerFunc fun
 	// This allows non-blocking close even if nothing is reading
 	doneChan := make(chan struct{}, 1)
 
-	// Create a new Routine instance
-	routine := localManager.NewGoRoutine(functionName).
+	// Build the Routine completely, then publish it. WaitForFunction reads
+	// Done from the tracking map, so the routine must not be visible there
+	// before Done is the channel this goroutine closes (NewGoRoutine would
+	// publish it first with a placeholder channel that is never closed).
+	routine := (&types.Routine{}).
+		SetFunctionName(functionName).
+		SetID(Helper.NewUUID()).
 		SetContext(routineCtx).
 		SetCancel(cancel).
-		SetDone(doneChan) // Override the channel created in NewGoRoutine
+		SetDone(doneChan).
+		SetStartedAt(time.Now().UnixNano())
+	localManager.AddRoutine(routine)
 
 	// Record goroutine creation and measure creation duration
 	createStartTime := time.Now()
